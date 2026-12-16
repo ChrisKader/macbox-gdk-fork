@@ -6286,10 +6286,46 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
         if (out_res) *out_res = 0;
         return;
     }
-    atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
     long cbt_at_stop = atomic_load(&cbt_inflight);
     u64 cbt_stop_ns = cbt_now_ns();
-    int have_submit = trylock_mutex_ms(&submit_lock, 300);
+    u64 exit_drain_ms = (u64)cbt_env_long("MACBOX_METAL_EXIT_DRAIN_MS", 5000);
+    // One deadline for every wait of an exit for the GPU, however many there are.
+    u64 exit_deadline_ns = cbt_stop_ns + exit_drain_ms * 1000000ull;
+
+    // An exit drains before it declares the GPU stopped. Once `gpu_stopping`
+    // is set, `wait_serial` answers "done" at once and `submit` fakes or cuts
+    // its stream. Set before the drain, those answers reach the title while
+    // the GPU still runs its work: the title pays its fences and reuses
+    // memory that queued work still reads, indirect arguments among it. A
+    // direct indirect dispatch that then fetches a rewritten group count can
+    // run for hours, and its process cannot exit. So an exit first takes
+    // `submit_lock` (a submission under way commits whole; new submissions
+    // block on the lock), waits for every committed command buffer while
+    // `wait_serial` still waits for the real completion, and only then sets
+    // `gpu_stopping`.
+    // Without the lock it stops at once, as before. A second exit while one
+    // drains (a signal beside a window close) waits for that one to stop the
+    // GPU, so it cannot bring the early answers back.
+    //   MACBOX_METAL_EXIT_DRAIN_FIRST=0   the earlier order: stop, then drain
+    static _Atomic int exit_drain_claimed;
+    int drain_first = for_exit && cbt_env_long("MACBOX_METAL_EXIT_DRAIN_FIRST", 1) != 0
+        && !atomic_load_explicit(&gpu_revoked, memory_order_acquire)
+        && !atomic_load_explicit(&gpu_stopping, memory_order_acquire);
+    if (drain_first && atomic_exchange(&exit_drain_claimed, 1) != 0) {
+        drain_first = 0;
+        while (!gpu_dead() && cbt_now_ns() < exit_deadline_ns + 1000000000ull) usleep(1000);
+    }
+    int have_submit = 0;
+    double first_drain_ms = 0;
+    if (drain_first) {
+        have_submit = trylock_mutex_ms(&submit_lock, 1000);
+        if (have_submit) {
+            cbt_wait_idle(cbt_ms_until(exit_deadline_ns));
+            first_drain_ms = (cbt_now_ns() - cbt_stop_ns) * 1e-6;
+        }
+    }
+    atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
+    if (!drain_first) have_submit = trylock_mutex_ms(&submit_lock, 300);
 
     u64 s0 = last_serial;
     u64 d0 = last_direct_serial;
@@ -6299,14 +6335,13 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
 
     int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
     int all_drained = 0;
-    u64 exit_drain_ms = (u64)cbt_env_long("MACBOX_METAL_EXIT_DRAIN_MS", 5000);
     if (for_exit && !revoked) {
         // Every command buffer committed, before any event is bumped out of
         // order. The serial events are no test of this: they say nothing of
         // the cuts of a submit that stopped half way, of the present or of
         // MetalFX, and a serial given out after the stop has no command
         // buffer to signal it (waiting for one only ran into the timeout).
-        all_drained = cbt_wait_idle(exit_drain_ms) == 0;
+        all_drained = cbt_wait_idle(cbt_ms_until(exit_deadline_ns)) == 0;
     }
 
     // Ensure async present worker is idle before ending residency so it cannot
@@ -6328,7 +6363,7 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     }
 ap_done_wait:
     // The present worker may have committed its job since.
-    if (for_exit && !revoked && all_drained) all_drained = cbt_wait_idle(exit_drain_ms) == 0;
+    if (for_exit && !revoked && all_drained) all_drained = cbt_wait_idle(cbt_ms_until(exit_deadline_ns)) == 0;
 
     s0 = last_serial;
     d0 = last_direct_serial;
@@ -6436,8 +6471,9 @@ ap_done_wait:
     static _Atomic int rev_logged, exit_logged;
     int should_log = for_exit ? (atomic_exchange(&exit_logged, 1) == 0) : (atomic_exchange(&rev_logged, 1) == 0);
     if (should_log) {
-        fprintf(stderr, "macbox_metal: teardown (%s): drained=%d events_bumped=%llu residency_ended=%d locked=%d/%d inflight=%ld (%ld when stopped, %.0f ms)\n",
-                why ? why : "?", all_drained, bumped, ended_res, have_submit, have_res, exit_inflight, cbt_at_stop, cbt_waited_ms);
+        fprintf(stderr, "macbox_metal: teardown (%s): drained=%d events_bumped=%llu residency_ended=%d locked=%d/%d inflight=%ld (%ld when stopped, %.0f ms) drain_first=%d (%.0f ms)\n",
+                why ? why : "?", all_drained, bumped, ended_res, have_submit, have_res, exit_inflight, cbt_at_stop, cbt_waited_ms,
+                drain_first, first_drain_ms);
         if (exit_inflight > 0) {
             const char *old_label = NULL;
             u64 old_serial = 0;

@@ -327,6 +327,12 @@ static long cbt_wait_idle(u64 timeout_ms)
         usleep(1000);
     }
 }
+// What is left of a deadline in ms (0 once it has passed).
+static inline u64 cbt_ms_until(u64 deadline_ns)
+{
+    u64 now = cbt_now_ns();
+    return deadline_ns > now ? (deadline_ns - now + 999999ull) / 1000000ull : 0;
+}
 // Command buffers on `queue` wait for the one before through
 // `queue_order_fast`, a plain MTLEvent: a wait on the MTLSharedEvent leaves
 // the GPU idle between command buffers (about 75 us each), a wait on a
