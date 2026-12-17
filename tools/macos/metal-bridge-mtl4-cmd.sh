@@ -114,6 +114,15 @@ static int mfx4_ensure_compiler(void) API_AVAILABLE(macos(26.0))
     return 1;
 }
 #endif
+// A scaler waits for its own previous run. If the command buffer with that run
+// is never sent, the next one waits until the GPU's timeout, so make new ones.
+static void mfx4_forget(void)
+{
+#if MACBOX_HAVE_MTL4FX
+    mfx4_temporal = nil;
+    mfx4_spatial = nil;
+#endif
+}
 
 static void mtl4_check_gpu_revoked(NSError *e) API_AVAILABLE(macos(26.0))
 {
@@ -703,6 +712,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
 
         u64 dbg_step = 0, dbg_at = 0, dbg_kind = 0, dbg_len = 0;
         int sub_cb_committed = 0;
+        int mfx_unsent = 0; // a MetalFX scaler is in `cb4`, see `mfx4_forget`
         // What this submission took and nothing signals yet
         // (`abandon_submission`).
         u64 open_serial = 0, open_qseq = 0;
@@ -1217,6 +1227,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 detile_overflow = nil; \
                 detile_overflow_requested = 0; \
                 sub_cb_committed = 1; \
+                mfx_unsent = 0; \
                 st_extra_cbs++; \
                 slot_held = 0; \
                 slot = (int)(mtl4_ring_idx[qid]++ % MTL4_CMD_RING); \
@@ -2820,7 +2831,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                             ts4.fence = (use_fence && ((qid == 0 && rfence_armed) || fence_armed))
                                 ? ((qid == 0 && rfence_armed) ? mtl4_rfence : qfence4) : nil;
                             [ts4 encodeToCommandBuffer:cb4];
-                            cb_encoded = 1;
+                            cb_encoded = 1; mfx_unsent = 1;
                             mfx_post_bar = 1;
                             last_was_render = 0; render_bar_pending = 1; nonrender_pending = 1;
                             ts4.colorTexture = nil; ts4.depthTexture = nil; ts4.motionTexture = nil;
@@ -2898,7 +2909,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                             ss4.fence = (use_fence && ((qid == 0 && rfence_armed) || fence_armed))
                                 ? ((qid == 0 && rfence_armed) ? mtl4_rfence : qfence4) : nil;
                             [ss4 encodeToCommandBuffer:cb4];
-                            cb_encoded = 1;
+                            cb_encoded = 1; mfx_unsent = 1;
                             mfx_post_bar = 1;
                             last_was_render = 0; render_bar_pending = 1; nonrender_pending = 1;
                             ss4.colorTexture = nil; ss4.outputTexture = nil;
@@ -3337,6 +3348,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 slot_held = 0;
             }
             if (detile_overflow_requested) [detile_overflow endResidency];
+            if (mfx_unsent) mfx4_forget();
             if (!sub_cb_committed) {
                 mtl4_fence_armed[qid] = saved_fence_armed;
                 if (qid == 0) mtl4_rfence_armed = saved_rfence_armed;
@@ -3570,6 +3582,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
                 for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;
             }
+            if (mfx_unsent) mfx4_forget();
             if (clamped_at) { free(clamped_at); clamped_at = NULL; }
             if (rect_offs) { free(rect_offs); rect_offs = NULL; }
             for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
