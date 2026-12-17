@@ -12,6 +12,7 @@ use super::*;
 #[cfg(macbox_dxc_metal)]
 mod gpu_produced_indirect;
 mod heap_defer_tests;
+mod lifecycle;
 
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
@@ -5143,9 +5144,8 @@ fn shutdown_waits_for_command_buffers_in_flight() {
 /// for work the GPU has not finished. A child process commits a run of fills
 /// of one buffer, the last with a value of its own, and shuts down at once; a
 /// second thread keeps waiting for the last serial. When its wait answers, the
-/// buffer must hold the last fill's value. With the earlier order
-/// (`MACBOX_METAL_EXIT_DRAIN_FIRST=0`) the stop is declared first and the wait
-/// answers at once while the fills still run, which this test catches.
+/// buffer must hold the last fill's value. A stop that answers waits before the
+/// GPU is idle fails this test.
 #[test]
 fn shutdown_answers_no_wait_before_the_gpu_finished() {
     use std::sync::atomic::{AtomicBool, Ordering};
